@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>esp-ebus firmware installer</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 42rem; margin: 2rem auto; padding: 0 1rem; color: #222; }
+  fieldset { border: 1px solid #ccc; border-radius: 6px; margin-bottom: 1rem; }
+  legend { font-weight: 600; }
+  label { display: block; margin: .4rem 0; }
+  select, button { font-size: 1rem; padding: .4rem .6rem; }
+  button { cursor: pointer; }
+  button:disabled { cursor: not-allowed; }
+  table { border-collapse: collapse; margin-top: .6rem; }
+  td { padding: .15rem 1rem .15rem 0; }
+  td:first-child { color: #666; }
+  progress { width: 100%; height: 1.2rem; }
+  pre { background: #111; color: #ddd; padding: .6rem; height: 12rem; overflow: auto; font-size: .8rem; }
+  .note { color: #666; font-size: .85rem; }
+  .err { color: #b00020; }
+</style>
+</head>
+<body>
+<h1>esp-ebus firmware installer</h1>
+<p>Release images are for ESP32-C3 eBUS adapters. Installing a full image
+overwrites the bootloader, partition table and firmware. Back up your settings first.</p>
+<p id="unsupported" class="err" hidden>
+  Web Serial is not available in this browser. Use Chrome, Edge or Opera on a desktop.
+</p>
+
+<fieldset>
+  <legend>1. Connect</legend>
+  <button id="connect">Connect and read device info</button>
+  <table id="info" hidden>
+    <tr><td>Chip</td><td id="chip">-</td></tr>
+    <tr><td>MAC</td><td id="mac">-</td></tr>
+    <tr><td>Flash size</td><td id="flashsize">-</td></tr>
+    <tr><td>Board version (eFuse)</td><td id="board">-</td></tr>
+  </table>
+</fieldset>
+
+<fieldset>
+  <legend>2. Choose firmware</legend>
+  <label><input type="radio" name="source" value="release" checked> GitHub release</label>
+  <label>Release
+    <select id="release"><option>Loading…</option></select>
+  </label>
+  <label><input type="radio" name="variant" value="standard" checked> Standard (bridge) build</label>
+  <label><input type="radio" name="variant" value="internal"> Internal build</label>
+  <label><input type="radio" name="source" value="local"> Local binary</label>
+  <label>Binary file <input type="file" id="file" accept=".bin,application/octet-stream"></label>
+  <label>Flash offset <input type="text" id="offset" value="0x0" spellcheck="false"></label>
+  <p class="note">For local files, enter the offset required by that image.
+    A full-flash image normally starts at 0x0; an application-only image may
+    require another offset. Choosing the wrong offset or image can prevent the device from booting.</p>
+  <label><input type="checkbox" id="erase"> Erase entire flash first (resets all settings)</label>
+  <p class="note" id="selected"></p>
+</fieldset>
+
+<fieldset>
+  <legend>3. Install</legend>
+  <button id="flash" disabled>Install</button>
+  <button id="disconnect" disabled>Disconnect</button>
+  <p><progress id="progress" value="0" max="100"></progress></p>
+  <pre id="log"></pre>
+</fieldset>
+
+<script type="module">
+import { ESPLoader, Transport } from "https://cdn.jsdelivr.net/npm/esptool-js@0.5.4/+esm";
+
+const $ = (id) => document.getElementById(id);
+const logEl = $("log");
+const log = (msg) => { logEl.textContent += msg + "\n"; logEl.scrollTop = logEl.scrollHeight; };
+const terminal = {
+  clean() { logEl.textContent = ""; },
+  writeLine(d) { log(d); },
+  write(d) { logEl.textContent += d; },
+};
+
+// BLOCK3 (USR_DATA) word 7 on ESP32-C3; the adapter version is bits 248..255.
+const C3_EFUSE_USR_DATA7 = 0x60008800 + 0x98;
+
+let releases = [];
+let port = null, transport = null, loader = null, busy = false, connected = false;
+let isC3 = false;
+
+function formatBoardVersion(raw) {
+  if (raw === 0x00) return "pre-7.0 (eFuse unset)";
+  const major = raw >> 4, minor = raw & 0x0f;
+  if (major <= 9 && minor <= 9) return `${major}.${minor}`;
+  return "0x" + raw.toString(16).padStart(2, "0").toUpperCase();
+}
+
+function selectedBuild() {
+  const rel = releases[$("release").value];
+  if (!rel) return null;
+  const variant = document.querySelector('input[name="variant"]:checked').value;
+  return { rel, variant, build: rel.builds[variant] };
+}
+
+function refreshSelection() {
+  const local = document.querySelector('input[name="source"]:checked').value === "local";
+  $("release").disabled = local || !releases.length || busy;
+  $("file").disabled = !local || busy;
+  $("offset").disabled = !local || busy;
+  if (local) {
+    document.querySelectorAll('input[name="variant"]').forEach((input) => { input.disabled = true; });
+    const file = $("file").files[0];
+    const offset = $("offset").value.trim();
+    const validOffset = /^(0x[0-9a-f]+|[0-9]+)$/i.test(offset) &&
+      Number.isSafeInteger(Number(offset)) && Number(offset) <= 0xffffffff;
+    $("selected").textContent = file && validOffset
+      ? `Local image: ${file.name} at 0x${Number(offset).toString(16)}`
+      : "Choose a binary and enter a valid non-negative flash offset.";
+    $("flash").disabled = !connected || busy || !file || !file.size || !validOffset;
+    return;
+  }
+  const sel = selectedBuild();
+  if (!sel) {
+    $("selected").textContent = "No release list available. You can still select a local binary.";
+    $("flash").disabled = true;
+    return;
+  }
+  for (const v of ["standard", "internal"]) {
+    document.querySelector(`input[value="${v}"]`).disabled = !sel.rel.builds[v] || busy;
+  }
+  if (!sel.build) {
+    const other = sel.variant === "internal" ? "standard" : "internal";
+    if (sel.rel.builds[other]) {
+      document.querySelector(`input[value="${other}"]`).checked = true;
+      return refreshSelection();
+    }
+    $("selected").textContent = "No flashable image in this release.";
+    $("flash").disabled = true;
+    return;
+  }
+  $("selected").textContent = `Image: ${sel.build.name}`;
+  $("flash").disabled = !connected || !isC3 || busy;
+  if (connected && !isC3) $("selected").textContent += " — release images require an ESP32-C3.";
+}
+
+async function loadReleases() {
+  try {
+    const r = await fetch("releases.json", { cache: "no-cache" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    releases = (await r.json()).releases;
+    if (!Array.isArray(releases) || !releases.length) throw new Error("No releases available");
+    const sel = $("release");
+    sel.innerHTML = "";
+    releases.forEach((rel, i) => {
+      const o = document.createElement("option");
+      o.value = i;
+      const date = rel.date ? " – " + rel.date.slice(0, 10) : "";
+      o.textContent = `${rel.name}${rel.prerelease ? " (pre-release)" : ""}${date}`;
+      sel.appendChild(o);
+    });
+    refreshSelection();
+  } catch (e) {
+    $("release").innerHTML = "<option>Failed to load releases</option>";
+    log("Cannot load releases.json: " + e.message);
+    refreshSelection();
+  }
+}
+
+async function readDeviceInfo() {
+  const chipName = await loader.main();
+  $("chip").textContent = chipName;
+  try { $("mac").textContent = await loader.chip.readMac(loader); }
+  catch (e) { $("mac").textContent = "Unavailable"; log("MAC read failed: " + e.message); }
+  try {
+    const size = await loader.getFlashSize();
+    $("flashsize").textContent = size ? (size >= 1024 ? `${size / 1024} MB` : `${size} KB`) : "Unknown";
+  } catch (e) { $("flashsize").textContent = "Unavailable"; log("Flash size read failed: " + e.message); }
+
+  isC3 = /ESP32-C3/i.test(chipName);
+  if (isC3) {
+    const word = await loader.readReg(C3_EFUSE_USR_DATA7);
+    $("board").textContent = formatBoardVersion((word >>> 24) & 0xff);
+  } else {
+    $("board").textContent = "unsupported chip (esp-ebus targets ESP32-C3)";
+  }
+  $("info").hidden = false;
+}
+
+async function connect() {
+  try {
+    $("connect").disabled = true;
+    port = await navigator.serial.requestPort();
+    transport = new Transport(port, false);
+    loader = new ESPLoader({ transport, baudrate: 460800, romBaudrate: 115200, terminal });
+    await readDeviceInfo();
+    connected = true;
+    $("disconnect").disabled = false;
+    refreshSelection();
+  } catch (e) {
+    log("Connect failed: " + e.message);
+    await disconnect();
+  }
+}
+
+async function disconnect() {
+  try { if (transport) await transport.disconnect(); }
+  catch (e) { log("Disconnect failed: " + e.message); }
+  port = transport = loader = null;
+  connected = isC3 = false;
+  $("connect").disabled = !("serial" in navigator);
+  $("disconnect").disabled = true;
+  refreshSelection();
+}
+
+function binaryString(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  return s;
+}
+
+async function flash() {
+  const local = document.querySelector('input[name="source"]:checked').value === "local";
+  const sel = selectedBuild();
+  const file = $("file").files[0];
+  if (!connected || busy || $("flash").disabled || (!local && (!sel || !sel.build))) return;
+  const address = local ? Number($("offset").value.trim()) : 0;
+  const name = local ? file.name : sel.build.name;
+  if (!confirm(`Flash ${name} at 0x${address.toString(16)}? ` +
+    "This will overwrite flash contents. Verify the image and offset first.")) return;
+  busy = true;
+  $("disconnect").disabled = true;
+  refreshSelection();
+  try {
+    let buffer;
+    if (local) {
+      buffer = await file.arrayBuffer();
+    } else {
+      log(`Downloading ${name}…`);
+      const response = await fetch(new URL(sel.build.path, location.href));
+      if (!response.ok) throw new Error(`Download failed: HTTP ${response.status}`);
+      buffer = await response.arrayBuffer();
+    }
+    if (!buffer.byteLength) throw new Error("The selected image is empty");
+    const data = binaryString(buffer);
+    $("progress").value = 0;
+    await loader.writeFlash({
+      fileArray: [{ data, address }],
+      flashSize: "keep", flashMode: "keep", flashFreq: "keep",
+      eraseAll: $("erase").checked,
+      compress: true,
+      reportProgress: (_i, written, total) => { $("progress").value = (written / total) * 100; },
+    });
+    await loader.after();
+    log("Done. Device has been reset.");
+  } catch (e) {
+    log("Install failed: " + e.message);
+  } finally {
+    busy = false;
+    await disconnect();
+  }
+}
+
+if (!("serial" in navigator)) {
+  $("unsupported").hidden = false;
+  $("connect").disabled = true;
+}
+$("connect").onclick = connect;
+$("disconnect").onclick = disconnect;
+$("flash").onclick = flash;
+$("release").onchange = refreshSelection;
+document.querySelectorAll('input[name="variant"]').forEach((r) => (r.onchange = refreshSelection));
+document.querySelectorAll('input[name="source"]').forEach((r) => (r.onchange = refreshSelection));
+$("file").onchange = refreshSelection;
+$("offset").oninput = refreshSelection;
+refreshSelection();
+loadReleases();
+</script>
+</body>
+</html>
